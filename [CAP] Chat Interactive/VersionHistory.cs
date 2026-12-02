@@ -497,6 +497,8 @@ Also changed message about Ownership and adding mid game to be more clear about 
 - !karmasettings shows the decay percent from settings. A rate of 1 says 1%, not 100%.
 - Removing a viewer from the pawn queue takes them off the list. It no longer adds starting coins or karma.
 - !bal karma face follows the karma cap. It stays the same when the cap is 200.
+- !passion follows Vanilla Skills Expanded when that mod is loaded. A success steps one passion, including apathy. A critical success stops at burning unless that skill is already burning. A critical failure does not clear apathy. If apathy is the only passion, the result is a useless skill or a laugh.
+- An unknown skill, an expertise name, or a skill the pawn cannot use no longer takes coins on !passion.
 
 <b>TRANSLATIONS</b>
 ───────────────────

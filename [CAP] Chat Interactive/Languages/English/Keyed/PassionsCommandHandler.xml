@@ -40,5 +40,14 @@
   <RICS.PASSION.SuccessUpgrade>✅ SUCCESS! {0}'s {1} passion upgraded to 🔥🔥!</RICS.PASSION.SuccessUpgrade>
   <RICS.PASSION.SuccessAllMajor>✅ SUCCESS! Your pawn already has 🔥🔥 passions in all skills. Coins refunded!</RICS.PASSION.SuccessAllMajor>
   <RICS.PASSION.SuccessGainFirst>✅ SUCCESS! {0} gained 🔥 passion for {1}!</RICS.PASSION.SuccessGainFirst>
+  <RICS.PASSION.UnknownSkill>❌ {0} is not a skill.</RICS.PASSION.UnknownSkill>
+  <RICS.PASSION.ExpertiseNotSkill>❌ {0} is an expertise for {1}, not a skill.</RICS.PASSION.ExpertiseNotSkill>
+  <RICS.PASSION.SkillDisabled>❌ {0} cannot learn {1}.</RICS.PASSION.SkillDisabled>
+  <RICS.PASSION.AlreadyMax>✅ {0} is already as passionate as it gets. Coins refunded!</RICS.PASSION.AlreadyMax>
+  <RICS.PASSION.AllAtMax>✅ SUCCESS! Every skill is already as passionate as it gets. Coins refunded!</RICS.PASSION.AllAtMax>
+  <RICS.PASSION.PassionNow>✅ SUCCESS! {0}'s {1} passion is now {2}!</RICS.PASSION.PassionNow>
+  <RICS.PASSION.CritAlreadyMax>🎉 CRITICAL SUCCESS! {0} is already as passionate as it gets. Coins refunded!</RICS.PASSION.CritAlreadyMax>
+  <RICS.PASSION.CritAllAtMax>🎉 CRITICAL SUCCESS! Every skill is already as passionate as it gets. Coins refunded!</RICS.PASSION.CritAllAtMax>
+  <RICS.PASSION.CritPassionNow>🎉 CRITICAL SUCCESS! {0}'s {1} passion is now {2}!</RICS.PASSION.CritPassionNow>
 
 </LanguageData>

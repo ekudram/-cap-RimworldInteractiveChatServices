@@ -48,9 +48,8 @@ namespace CAP_ChatInteractive.Commands.ViewerCommands
                     return "RICS.PASSION.Usage".Translate();
 
                 // !passion <wager> <skill> OR !passion <skill> <wager> OR !passion <wager>
-                (int? wager, SkillDef targetSkill) = ParseWagerAndSkill(args);
-                if (wager == null)
-                    return "RICS.PASSION.Usage".Translate();
+                if (!TryParseWagerAndSkill(args, out int? wager, out SkillDef targetSkill, out string parseError))
+                    return parseError;
 
                 int finalWager = wager.Value;
 
@@ -63,6 +62,18 @@ namespace CAP_ChatInteractive.Commands.ViewerCommands
 
                 if (finalWager > maxW)
                     return "RICS.PASSION.MaxWager".Translate(maxW);
+
+                if (pawn.skills == null)
+                    return "RICS.PASSION.NoSkillsForPassion".Translate();
+
+                if (targetSkill != null)
+                {
+                    SkillRecord record = pawn.skills.GetSkill(targetSkill);
+                    if (record == null)
+                        return "RICS.PASSION.NoSkill".Translate(targetSkill.LabelCap);
+                    if (record.TotallyDisabled)
+                        return "RICS.PASSION.SkillDisabled".Translate(pawn.Name?.ToString() ?? "pawn", targetSkill.LabelCap);
+                }
 
                 if (viewer.Coins < finalWager)
                     return "RICS.PASSION.NotEnoughCoins".Translate(viewer.Coins, finalWager);
@@ -93,7 +104,10 @@ namespace CAP_ChatInteractive.Commands.ViewerCommands
                 foreach (var skill in pawn.skills.skills)
                 {
                     if (skill?.passion != RimWorld.Passion.None && skill.def != null)
-                        passionSkills.Add($"{skill.def.LabelCap}{GetPassionEmoji(skill.passion)}");
+                    {
+                        string mark = PassionCompat.Mark(skill.passion) ?? GetPassionEmoji(skill.passion);
+                        passionSkills.Add($"{skill.def.LabelCap}{mark}");
+                    }
                 }
 
                 if (!passionSkills.Any())
@@ -123,43 +137,59 @@ namespace CAP_ChatInteractive.Commands.ViewerCommands
         {
             skillDef = DefDatabase<SkillDef>.AllDefs.FirstOrDefault(s =>
                 s.defName.Equals(skillName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s.label, skillName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s.skillLabel, skillName, StringComparison.OrdinalIgnoreCase) ||
                 s.LabelCap.ToString().Equals(skillName, StringComparison.OrdinalIgnoreCase));
             return skillDef != null;
         }
 
         /// <summary>
-        /// Supports: !passion 5000 melee, !passion melee 5000, !passion 500 (random skill).
+        /// Supports !passion 500, !passion 500 melee, and !passion melee 500.
+        /// Extra words are one skill name. An unknown name or an expertise name does not start a wager.
         /// </summary>
-        private static (int? wager, SkillDef targetSkill) ParseWagerAndSkill(string[] args)
+        private static bool TryParseWagerAndSkill(string[] args, out int? wager, out SkillDef skill, out string error)
         {
-            int? wager = null;
-            SkillDef skill = null;
+            wager = null;
+            skill = null;
+            error = null;
+            var words = new List<string>();
+            int numbers = 0;
 
             foreach (string arg in args)
             {
                 if (int.TryParse(arg, out int num) && num > 0)
                 {
+                    numbers++;
                     if (wager == null)
                         wager = num;
                 }
-                else if (TryParseSkill(arg, out SkillDef parsedSkill))
+                else
                 {
-                    if (skill == null)
-                        skill = parsedSkill;
+                    words.Add(arg);
                 }
             }
 
-            if (wager != null && skill == null && args.Length == 1)
-                return (wager, null);
+            if (wager == null || numbers > 1)
+            {
+                error = "RICS.PASSION.Usage".Translate();
+                return false;
+            }
 
-            if (wager != null && skill != null)
-                return (wager, skill);
+            if (words.Count == 0)
+                return true;
 
-            // wager only with extra unrecognized tokens → treat as random (usage if no wager)
-            if (wager != null)
-                return (wager, skill);
+            string phrase = string.Join(" ", words);
+            if (TryParseSkill(phrase, out skill))
+                return true;
 
-            return (null, null);
+            if (PassionCompat.TryFindExpertise(phrase, out string expertise, out string parentSkill))
+            {
+                error = "RICS.PASSION.ExpertiseNotSkill".Translate(expertise, parentSkill);
+                return false;
+            }
+
+            error = "RICS.PASSION.UnknownSkill".Translate(phrase);
+            return false;
         }
     }
 }
