@@ -432,8 +432,8 @@ namespace CAP_ChatInteractive
         }
 
         /// <summary>
-        /// One VSE step on a normal success. Two steps on a critical success, stopping at burning
-        /// unless the skill is already burning.
+        /// One VSE step on a normal success. A critical success takes two steps, then one more
+        /// when that lands on burning, which is VSE critical.
         /// </summary>
         private static PassionResult ApplyModdedAdvance(Pawn pawn, int wager, Viewer viewer, SkillRecord skill,
             int steps, bool capAtBurning, bool critical)
@@ -449,6 +449,10 @@ namespace CAP_ChatInteractive
                 result.alreadyCharged = true;
                 return result;
             }
+
+            // A critical success that lands on burning (two flames) takes the next VSE step. That step is critical.
+            if (critical && next == Passion.Major && PassionCompat.TryAdvance(next, 1, false, out Passion top))
+                next = top;
 
             SetPassion(skill, next);
             string passionLabel = PassionCompat.Label(next);
