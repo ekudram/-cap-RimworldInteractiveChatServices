@@ -1,19 +1,9 @@
-﻿// PassionSystem.cs
+﻿// File: PassionSystem.cs
+//
 // Copyright (c) Captolamia
-// This file is part of CAP Chat Interactive.
-// 
-// CAP Chat Interactive is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published
-// by the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-// 
-// CAP Chat Interactive is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-// GNU Affero General Public License for more details.
-// 
-// You should have received a copy of the GNU Affero General Public License
-// along with CAP Chat Interactive. If not, see <https://www.gnu.org/licenses/>.
+// This file is part of CAP Chat Interactive (RICS).
+// Licensed under the GNU Affero General Public License v3.0 or later.
+// See LICENSE.txt in the project root for full license text.
 //
 // Handles passion gambling mechanics
 using System;
@@ -60,6 +50,7 @@ namespace CAP_ChatInteractive
             {
                 result.message = "RICS.PASSION.NoSkillsForPassion".Translate();
                 result.success = false;
+                result.alreadyCharged = true;
                 return result;
             }
 
@@ -104,6 +95,7 @@ namespace CAP_ChatInteractive
             {
                 result.message = "RICS.PASSION.NoSkill".Translate(targetSkill.LabelCap);
                 result.success = false;
+                result.alreadyCharged = true;
                 return result;
             }
 
@@ -131,6 +123,9 @@ namespace CAP_ChatInteractive
 
         private static PassionResult HandleTargetedSuccess(Pawn pawn, int wager, Viewer viewer, SkillRecord targetSkillRecord)
         {
+            if (PassionCompat.IsActive)
+                return ApplyModdedAdvance(pawn, wager, viewer, targetSkillRecord, steps: 1, capAtBurning: false, critical: false);
+
             var result = new PassionResult();
 
             if (targetSkillRecord.passion == Passion.Major)
@@ -166,10 +161,13 @@ namespace CAP_ChatInteractive
 
             if (rand.NextDouble() < ps.GetCustom<float>("targetedCritFailAffectTargetChance", 0.7f))
             {
+                if (PassionCompat.IsApathy(targetSkillRecord.passion))
+                    return FinishWithUselessOrLaugh(pawn, wager, viewer, targeted: true);
+
                 if (targetSkillRecord.passion != Passion.None)
                 {
-                    var lostPassionLevel = targetSkillRecord.passion == Passion.Major ? "major" : "minor";
-                    targetSkillRecord.passion = Passion.None;
+                    var lostPassionLevel = PassionLossName(targetSkillRecord.passion);
+                    SetPassion(targetSkillRecord, Passion.None);
                     result.message = "RICS.PASSION.TargetedCritFailLose".Translate(pawn.Name.ToString(), lostPassionLevel, targetSkillRecord.def.LabelCap);
                 }
                 else
@@ -180,9 +178,9 @@ namespace CAP_ChatInteractive
                         var wrongSkill = uselessSkills[rand.Next(uselessSkills.Count)];
                         var wrongSkillRecord = pawn.skills.GetSkill(wrongSkill);
 
-                        if (wrongSkillRecord.passion == Passion.None)
+                        if (wrongSkillRecord != null && wrongSkillRecord.passion == Passion.None)
                         {
-                            wrongSkillRecord.passion = Passion.Minor;
+                            SetPassion(wrongSkillRecord, Passion.Minor);
                             result.message = "RICS.PASSION.TargetedCritFailGainUseless".Translate(pawn.Name.ToString(), wrongSkill.LabelCap);
                         }
                         else
@@ -198,13 +196,20 @@ namespace CAP_ChatInteractive
             }
             else
             {
-                var allSkills = pawn.skills.skills.Where(s => s.passion != Passion.None).ToList();
-                if (allSkills.Count > 0)
+                var losers = pawn.skills.skills
+                    .Where(s => s != null && s.passion != Passion.None && !PassionCompat.IsApathy(s.passion) && !s.TotallyDisabled)
+                    .ToList();
+                if (losers.Count > 0)
                 {
-                    var randomSkill = allSkills[rand.Next(allSkills.Count)];
-                    var lostPassionLevel = randomSkill.passion == Passion.Major ? "major" : "minor";
-                    randomSkill.passion = Passion.None;
+                    var randomSkill = losers[rand.Next(losers.Count)];
+                    var lostPassionLevel = PassionLossName(randomSkill.passion);
+                    SetPassion(randomSkill, Passion.None);
                     result.message = "RICS.PASSION.TargetedCritFailRandomLose".Translate(pawn.Name.ToString(), lostPassionLevel, randomSkill.def.LabelCap);
+                }
+                else if (PassionCompat.IsApathy(targetSkillRecord.passion)
+                         || pawn.skills.skills.Any(s => s != null && PassionCompat.IsApathy(s.passion)))
+                {
+                    return FinishWithUselessOrLaugh(pawn, wager, viewer, targeted: true);
                 }
                 else
                 {
@@ -220,6 +225,9 @@ namespace CAP_ChatInteractive
 
         private static PassionResult HandleTargetedCriticalSuccess(Pawn pawn, int wager, Viewer viewer, SkillRecord skill)
         {
+            if (PassionCompat.IsActive)
+                return ApplyModdedAdvance(pawn, wager, viewer, skill, steps: 2, capAtBurning: true, critical: true);
+
             var result = new PassionResult();
 
             if (skill.passion == Passion.Major)
@@ -230,14 +238,19 @@ namespace CAP_ChatInteractive
                 return result;
             }
 
-            skill.passion = skill.passion == Passion.Minor ? Passion.Major : Passion.Minor;
-            var newPassionLevel = skill.passion == Passion.Major ? "major" : "minor";
+            return ApplyCriticalTwoFlames(pawn, wager, viewer, skill, skill.passion == Passion.Minor);
+        }
 
-            result.message = "RICS.PASSION.TargetedCritSuccessUpgrade".Translate(
-                pawn.Name.ToString(),
-                skill.def.LabelCap,
-                newPassionLevel
-            );
+        /// <summary>
+        /// Critical success always lands on two flames. A skill with one flame is told it already had one.
+        /// </summary>
+        private static PassionResult ApplyCriticalTwoFlames(Pawn pawn, int wager, Viewer viewer, SkillRecord skill, bool hadOneFlame)
+        {
+            var result = new PassionResult();
+            SetPassion(skill, Passion.Major);
+            result.message = hadOneFlame
+                ? "RICS.PASSION.CritSuccessHadFlame".Translate(pawn.Name.ToString(), skill.def.LabelCap)
+                : "RICS.PASSION.CritSuccessGainNew".Translate(pawn.Name.ToString(), skill.def.LabelCap);
             result.success = true;
             result.alreadyCharged = true;
             viewer.TakeCoins(wager);
@@ -256,41 +269,41 @@ namespace CAP_ChatInteractive
         private static PassionResult HandleCriticalSuccess(Pawn pawn, int wager, Viewer viewer,
             List<SkillRecord> currentPassions, List<SkillDef> availableSkills)
         {
+            if (PassionCompat.IsActive)
+                return HandleCriticalSuccessModded(pawn, wager, viewer, currentPassions, availableSkills);
+
             var result = new PassionResult();
             var rand = new Random();
             var ps = GetPassionSettings();
 
-            if (currentPassions.Count > 0 && rand.NextDouble() < ps.GetCustom<float>("critSuccessUpgradeVsNewChance", 0.5f))
+            var minorPassions = currentPassions.Where(p => p.passion == Passion.Minor).ToList();
+            var emptySkills = availableSkills.Where(def =>
             {
-                var skillToUpgrade = currentPassions[rand.Next(currentPassions.Count)];
-                var oldPassion = skillToUpgrade.passion;
+                var record = pawn.skills.GetSkill(def);
+                return record != null && record.passion == Passion.None;
+            }).ToList();
 
-                if (oldPassion == Passion.Major)
-                {
-                    result.message = "RICS.PASSION.CritSuccessAlreadyMajor".Translate(skillToUpgrade.def.LabelCap);
-                    result.success = true;
-                    result.alreadyCharged = true;
-                    return result;
-                }
+            // Upgrade an existing flame, or grant two flames on an empty skill. Never touch a skill already at two.
+            bool preferUpgrade = minorPassions.Count > 0 && emptySkills.Count > 0
+                ? rand.NextDouble() < ps.GetCustom<float>("critSuccessUpgradeVsNewChance", 0.5f)
+                : minorPassions.Count > 0;
 
-                skillToUpgrade.passion = oldPassion == Passion.Minor ? Passion.Major : Passion.Minor;
-                var newPassionLevel = skillToUpgrade.passion == Passion.Major ? "🔥🔥" : "🔥";
-
-                result.message = "RICS.PASSION.CritSuccessUpgrade".Translate(pawn.Name.ToString(), skillToUpgrade.def.LabelCap, newPassionLevel);
-                result.success = true;
+            if (preferUpgrade && minorPassions.Count > 0)
+            {
+                var skillToUpgrade = minorPassions[rand.Next(minorPassions.Count)];
+                return ApplyCriticalTwoFlames(pawn, wager, viewer, skillToUpgrade, hadOneFlame: true);
             }
-            else
+
+            if (emptySkills.Count > 0)
             {
-                var newSkillDef = availableSkills[rand.Next(availableSkills.Count)];
+                var newSkillDef = emptySkills[rand.Next(emptySkills.Count)];
                 var newSkill = pawn.skills.GetSkill(newSkillDef);
-                newSkill.passion = Passion.Minor;
-
-                result.message = "RICS.PASSION.CritSuccessGainNew".Translate(pawn.Name.ToString(), newSkillDef.LabelCap);
-                result.success = true;
+                return ApplyCriticalTwoFlames(pawn, wager, viewer, newSkill, hadOneFlame: false);
             }
 
+            result.message = "RICS.PASSION.CritSuccessAllMajor".Translate();
+            result.success = true;
             result.alreadyCharged = true;
-            viewer.TakeCoins(wager);
             return result;
         }
 
@@ -301,13 +314,21 @@ namespace CAP_ChatInteractive
             var rand = new Random();
             var ps = GetPassionSettings();
 
-            if (currentPassions.Count > 0 && rand.NextDouble() < ps.GetCustom<float>("critFailLoseVsWrongChance", 0.6f))
+            var losers = currentPassions.Where(s => !PassionCompat.IsApathy(s.passion)).ToList();
+            bool onlyApathy = currentPassions.Count > 0 && losers.Count == 0;
+            if (!onlyApathy && losers.Count > 0 && rand.NextDouble() < ps.GetCustom<float>("critFailLoseVsWrongChance", 0.6f))
             {
-                var skillToLose = currentPassions[rand.Next(currentPassions.Count)];
-                var lostPassionLevel = skillToLose.passion == Passion.Major ? "🔥🔥" : "🔥";
-                skillToLose.passion = Passion.None;
+                var skillToLose = losers[rand.Next(losers.Count)];
+                var lostPassionLevel = PassionCompat.IsActive
+                    ? PassionCompat.Label(skillToLose.passion)
+                    : skillToLose.passion == Passion.Major ? "🔥🔥" : "🔥";
+                SetPassion(skillToLose, Passion.None);
 
                 result.message = "RICS.PASSION.CritFailLose".Translate(pawn.Name.ToString(), lostPassionLevel, skillToLose.def.LabelCap);
+            }
+            else if (onlyApathy)
+            {
+                return FinishWithUselessOrLaugh(pawn, wager, viewer, targeted: false);
             }
             else
             {
@@ -318,9 +339,9 @@ namespace CAP_ChatInteractive
                 var wrongSkillDef = uselessSkills[rand.Next(uselessSkills.Count)];
                 var wrongSkill = pawn.skills.GetSkill(wrongSkillDef);
 
-                if (wrongSkill.passion == Passion.None)
+                if (wrongSkill != null && wrongSkill.passion == Passion.None)
                 {
-                    wrongSkill.passion = Passion.Minor;
+                    SetPassion(wrongSkill, Passion.Minor);
                     result.message = "RICS.PASSION.CritFailGainUseless".Translate(pawn.Name.ToString(), wrongSkillDef.LabelCap);
                 }
                 else
@@ -338,6 +359,9 @@ namespace CAP_ChatInteractive
         private static PassionResult HandleSuccess(Pawn pawn, int wager, Viewer viewer,
             List<SkillRecord> currentPassions, List<SkillDef> availableSkills)
         {
+            if (PassionCompat.IsActive)
+                return HandleSuccessModded(pawn, wager, viewer, currentPassions, availableSkills);
+
             var result = new PassionResult();
 
             if (currentPassions.Count > 0)
@@ -346,7 +370,7 @@ namespace CAP_ChatInteractive
                 if (minorPassions.Count > 0)
                 {
                     var skillToUpgrade = minorPassions[new Random().Next(minorPassions.Count)];
-                    skillToUpgrade.passion = Passion.Major;
+                    SetPassion(skillToUpgrade, Passion.Major);
 
                     result.message = "RICS.PASSION.SuccessUpgrade".Translate(pawn.Name.ToString(), skillToUpgrade.def.LabelCap);
                     result.success = true;
@@ -363,7 +387,7 @@ namespace CAP_ChatInteractive
             {
                 var newSkillDef = availableSkills[new Random().Next(availableSkills.Count)];
                 var newSkill = pawn.skills.GetSkill(newSkillDef);
-                newSkill.passion = Passion.Minor;
+                SetPassion(newSkill, Passion.Minor);
                 
                 result.message = "RICS.PASSION.SuccessGainFirst".Translate(pawn.Name.ToString(), newSkillDef.LabelCap);
                 result.success = true;
@@ -376,13 +400,19 @@ namespace CAP_ChatInteractive
 
         private static List<SkillRecord> GetPawnPassions(Pawn pawn)
         {
-            return pawn.skills.skills.Where(s => s.passion != Passion.None).ToList();
+            return pawn.skills.skills
+                .Where(s => s != null && !s.TotallyDisabled && s.passion != Passion.None)
+                .ToList();
         }
 
         private static List<SkillDef> GetSkillsWithPassionPotential(Pawn pawn)
         {
             var allSkills = DefDatabase<SkillDef>.AllDefs.ToList();
-            return allSkills.Where(s => pawn.skills.GetSkill(s) != null).ToList();
+            return allSkills.Where(s =>
+            {
+                SkillRecord record = pawn.skills.GetSkill(s);
+                return record != null && !record.TotallyDisabled;
+            }).ToList();
         }
 
         private static bool IsUselessSkill(SkillDef skill)
@@ -396,9 +426,166 @@ namespace CAP_ChatInteractive
             var uselessSkillIds = new[] { "Artistic", "Intellectual", "Social", "Animals" };
 
             return pawn.skills.skills
-                .Where(s => s != null && s.def != null && uselessSkillIds.Contains(s.def.defName) && s.passion == Passion.None)
+                .Where(s => s != null && s.def != null && !s.TotallyDisabled && uselessSkillIds.Contains(s.def.defName) && s.passion == Passion.None)
                 .Select(s => s.def)
                 .ToList();
+        }
+
+        /// <summary>
+        /// One VSE step on a normal success. A critical success takes two steps, then one more
+        /// when that lands on burning, which is VSE critical.
+        /// </summary>
+        private static PassionResult ApplyModdedAdvance(Pawn pawn, int wager, Viewer viewer, SkillRecord skill,
+            int steps, bool capAtBurning, bool critical)
+        {
+            var result = new PassionResult();
+            string skillLabel = skill?.def != null ? skill.def.LabelCap.ToString() : "skill";
+            if (skill?.def == null || !PassionCompat.TryAdvance(skill.passion, steps, capAtBurning, out Passion next))
+            {
+                result.message = critical
+                    ? "RICS.PASSION.CritAlreadyMax".Translate(skillLabel)
+                    : "RICS.PASSION.AlreadyMax".Translate(skillLabel);
+                result.success = true;
+                result.alreadyCharged = true;
+                return result;
+            }
+
+            // A critical success that lands on burning (two flames) takes the next VSE step. That step is critical.
+            if (critical && next == Passion.Major && PassionCompat.TryAdvance(next, 1, false, out Passion top))
+                next = top;
+
+            SetPassion(skill, next);
+            string passionLabel = PassionCompat.Label(next);
+            result.message = critical
+                ? "RICS.PASSION.CritPassionNow".Translate(pawn.Name.ToString(), skill.def.LabelCap, passionLabel)
+                : "RICS.PASSION.PassionNow".Translate(pawn.Name.ToString(), skill.def.LabelCap, passionLabel);
+            result.success = true;
+            result.alreadyCharged = true;
+            viewer.TakeCoins(wager);
+            return result;
+        }
+
+        private static PassionResult HandleSuccessModded(Pawn pawn, int wager, Viewer viewer,
+            List<SkillRecord> currentPassions, List<SkillDef> availableSkills)
+        {
+            if (currentPassions.Count > 0)
+            {
+                var stepable = currentPassions
+                    .Where(s => PassionCompat.TryAdvance(s.passion, 1, false, out _))
+                    .ToList();
+                if (stepable.Count == 0)
+                    return RefundMax(critical: false);
+
+                var skill = stepable[new Random().Next(stepable.Count)];
+                return ApplyModdedAdvance(pawn, wager, viewer, skill, steps: 1, capAtBurning: false, critical: false);
+            }
+
+            var empty = EmptySkills(pawn, availableSkills, steps: 1, capAtBurning: false);
+            if (empty.Count == 0)
+                return RefundMax(critical: false);
+
+            var grant = empty[new Random().Next(empty.Count)];
+            return ApplyModdedAdvance(pawn, wager, viewer, grant, steps: 1, capAtBurning: false, critical: false);
+        }
+
+        private static PassionResult HandleCriticalSuccessModded(Pawn pawn, int wager, Viewer viewer,
+            List<SkillRecord> currentPassions, List<SkillDef> availableSkills)
+        {
+            var rand = new Random();
+            var ps = GetPassionSettings();
+            var upgrade = currentPassions
+                .Where(s => PassionCompat.TryAdvance(s.passion, 2, true, out _))
+                .ToList();
+            var empty = EmptySkills(pawn, availableSkills, steps: 2, capAtBurning: true);
+
+            bool preferUpgrade = upgrade.Count > 0 && empty.Count > 0
+                ? rand.NextDouble() < ps.GetCustom<float>("critSuccessUpgradeVsNewChance", 0.5f)
+                : upgrade.Count > 0;
+
+            if (preferUpgrade && upgrade.Count > 0)
+                return ApplyModdedAdvance(pawn, wager, viewer, upgrade[rand.Next(upgrade.Count)], steps: 2, capAtBurning: true, critical: true);
+            if (empty.Count > 0)
+                return ApplyModdedAdvance(pawn, wager, viewer, empty[rand.Next(empty.Count)], steps: 2, capAtBurning: true, critical: true);
+            if (upgrade.Count > 0)
+                return ApplyModdedAdvance(pawn, wager, viewer, upgrade[rand.Next(upgrade.Count)], steps: 2, capAtBurning: true, critical: true);
+
+            return RefundMax(critical: true);
+        }
+
+        private static List<SkillRecord> EmptySkills(Pawn pawn, List<SkillDef> availableSkills, int steps, bool capAtBurning)
+        {
+            var empty = new List<SkillRecord>();
+            foreach (SkillDef def in availableSkills)
+            {
+                SkillRecord record = pawn.skills.GetSkill(def);
+                if (record != null && record.passion == Passion.None && PassionCompat.TryAdvance(record.passion, steps, capAtBurning, out _))
+                    empty.Add(record);
+            }
+
+            return empty;
+        }
+
+        private static PassionResult RefundMax(bool critical)
+        {
+            return new PassionResult
+            {
+                message = critical
+                    ? "RICS.PASSION.CritAllAtMax".Translate()
+                    : "RICS.PASSION.AllAtMax".Translate(),
+                success = true,
+                alreadyCharged = true
+            };
+        }
+
+        /// <summary>
+        /// Crit-fail fallback when there is no passion that can be removed. Apathy is one of those cases.
+        /// Always returns a chat line. The wager is still spent, same as the other crit-fail results.
+        /// </summary>
+        private static PassionResult FinishWithUselessOrLaugh(Pawn pawn, int wager, Viewer viewer, bool targeted)
+        {
+            var result = new PassionResult();
+            var rand = new Random();
+            var useless = GetUselessSkills(pawn);
+
+            if (useless.Count > 0)
+            {
+                SkillDef wrong = useless[rand.Next(useless.Count)];
+                SkillRecord record = pawn.skills?.GetSkill(wrong);
+                if (record != null && !record.TotallyDisabled && record.passion == Passion.None)
+                {
+                    SetPassion(record, Passion.Minor);
+                    result.message = targeted
+                        ? "RICS.PASSION.TargetedCritFailGainUseless".Translate(pawn.Name.ToString(), wrong.LabelCap)
+                        : "RICS.PASSION.CritFailGainUseless".Translate(pawn.Name.ToString(), wrong.LabelCap);
+                    result.success = false;
+                    result.alreadyCharged = true;
+                    viewer.TakeCoins(wager);
+                    return result;
+                }
+            }
+
+            result.message = targeted
+                ? "RICS.PASSION.TargetedCritFailLaugh".Translate(wager)
+                : "RICS.PASSION.CritFailLaugh".Translate(wager);
+            result.success = false;
+            result.alreadyCharged = true;
+            viewer.TakeCoins(wager);
+            return result;
+        }
+
+        private static string PassionLossName(Passion passion)
+        {
+            if (PassionCompat.IsActive)
+                return PassionCompat.Label(passion);
+            return passion == Passion.Major ? "major" : "minor";
+        }
+
+        private static void SetPassion(SkillRecord skill, Passion passion)
+        {
+            if (skill == null || skill.passion == passion)
+                return;
+            skill.passion = passion;
+            PassionCompat.ClearLearnCache();
         }
     }
 }
