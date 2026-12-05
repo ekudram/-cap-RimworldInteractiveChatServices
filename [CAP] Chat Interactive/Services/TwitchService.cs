@@ -45,6 +45,28 @@ namespace CAP_ChatInteractive
         private readonly TimeSpan _messageDelay = TimeSpan.FromMilliseconds(100);
         private bool _isConnecting = false;
         private CancellationTokenSource _connectionTimeoutToken;
+
+        // One TwitchClient is live. A generation marks that attempt so a timed-out
+        // connect cannot join late and sit beside the next client.
+        private readonly object _connectionLock = new object();
+        private int _connectionGeneration;
+        private bool _disconnectRequested;
+        private int _reconnectInProgress;
+        private int _reconnectEpoch;
+        private int _reconnectFailures;
+        private int _attemptLost;
+        private DateTime _ignoreDisconnectUntil = DateTime.MinValue;
+        private DateTime _nextReconnectUtc = DateTime.MinValue;
+        private int _clientInstanceId;
+        private readonly Dictionary<TwitchClient, int> _clientIds = new Dictionary<TwitchClient, int>();
+        private readonly Dictionary<TwitchClient, int> _clientGenerations = new Dictionary<TwitchClient, int>();
+
+        // TwitchLib can deliver the same IRC line twice after its own reconnect.
+        private readonly object _seenMessageLock = new object();
+        private readonly Dictionary<string, DateTime> _seenMessageIds = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private const int SeenMessageIdCap = 500;
+        private static readonly TimeSpan SeenMessageIdWindow = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan DisconnectDebounce = TimeSpan.FromSeconds(2);
         private DateTime _lastWhisperReminderTime = DateTime.MinValue;
         private TwitchAPI _helixApi;
         private readonly Dictionary<string, string> _userIdCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -105,163 +127,250 @@ namespace CAP_ChatInteractive
             }
         }
 
+        /// <summary>User or startup connect. Stops any in-flight auto-reconnect first.</summary>
         public void Connect()
         {
-            if (_isConnecting)
+            CancelReconnect();
+            lock (_connectionLock)
             {
-                Logger.Debug("Already connecting - skipping duplicate request");
-                return;
+                _disconnectRequested = false;
             }
 
-            if (IsConnected)
-            {
-                Logger.Debug("Already connected - skipping");
-                return;
-            }
+            ConnectCore();
+        }
 
-            Logger.Twitch("Attempting to connect to Twitch...");
-            try
+        /// <summary>
+        /// Opens one new client. Returns false when this call did not start an attempt
+        /// (already connected, missing credentials, or a newer attempt won the lock).
+        /// </summary>
+        private bool ConnectCore()
+        {
+            TwitchClient previous = null;
+            int generation;
+            CancellationToken timeoutToken;
+
+            lock (_connectionLock)
             {
+                if (_isConnecting)
+                {
+                    Logger.Debug("Already connecting - skipping duplicate request");
+                    return false;
+                }
+
+                if (IsConnected)
+                {
+                    Logger.Debug("Already connected - skipping");
+                    return false;
+                }
+
                 if (_settings == null || !_settings.CanConnect)
                 {
                     Logger.Error("Cannot connect to Twitch: Missing credentials or settings null");
-                    // Messages.Message removed — can fire before MessageTypeDefOf is initialized (mod constructor / AutoConnect)
-                    return;
+                    return false;
                 }
 
+                _attemptLost = 0;
+                generation = ++_connectionGeneration;
                 _isConnecting = true;
 
-                // Clean up any previous stale state
                 _connectionTimeoutToken?.Cancel();
                 _connectionTimeoutToken = new CancellationTokenSource();
+                timeoutToken = _connectionTimeoutToken.Token;
 
-                // Improved timeout with better cleanup
-                _connectionTimeoutToken.Token.Register(() =>
-                {
-                    if (_isConnecting && !IsConnected)
-                    {
-                        Logger.Error("Twitch connection timeout - cleaning up state");
-                        Disconnect();  // This now safely resets everything
-                    }
-                });
+                previous = _client;
+                _client = null;
+            }
 
-                Task.Delay(15000, _connectionTimeoutToken.Token).ContinueWith(t =>
-                {
-                    if (!t.IsCanceled && _isConnecting && !IsConnected)
-                    {
-                        Logger.Error("Twitch connection timeout after 15s");
-                        Disconnect();
-                        // Messages.Message removed — can fire before MessageTypeDefOf is initialized
-                    }
-                });
+            Logger.Twitch($"Attempting to connect to Twitch... gen={generation}");
 
-                // Force client reset if it exists
-                if (_client != null)
-                {
-                    try
-                    {
-                        SafeUnsubscribeFromEvents();
-                        _client.Disconnect();
-                    }
-                    catch { }
-                    _client = null;
-                }
+            if (previous != null)
+                DropClientInstance(previous, "replaced");
 
-                InitializeClient();
+            int generationCaptured = generation;
+            Task.Delay(15000, timeoutToken).ContinueWith(t => HandleConnectTimeout(t, generationCaptured));
+
+            try
+            {
+                return InitializeClient(generation);
             }
             catch (Exception ex)
             {
                 Logger.Error($"Failed to start Twitch connection: {ex.Message}");
-                _settings.IsConnected = false;
-                _isConnecting = false;
-                _connectionTimeoutToken?.Cancel();
-                // Messages.Message removed — can fire before MessageTypeDefOf is initialized (mod constructor / AutoConnect)
+                TwitchClient failed = null;
+                lock (_connectionLock)
+                {
+                    if (generation == _connectionGeneration)
+                    {
+                        failed = _client;
+                        _client = null;
+                        if (_settings != null)
+                            _settings.IsConnected = false;
+                        _isConnecting = false;
+                        _connectionTimeoutToken?.Cancel();
+                        _connectionGeneration++;
+                    }
+                }
+
+                if (failed != null)
+                    DropClientInstance(failed, "connect-failed");
+                return false;
             }
         }
 
+        /// <summary>
+        /// User disconnect. Sets the flag before the client is dropped so a library
+        /// disconnect event does not start a reconnect.
+        /// </summary>
         public void Disconnect()
         {
+            TwitchClient client = null;
+            int clientId = 0;
             try
             {
-                _isConnecting = false;
-
-                // Safe token cancel
-                _connectionTimeoutToken?.Cancel();
-                _connectionTimeoutToken = null;  // Prevent reuse of disposed token
-
-                // Safe client disconnect
-                if (_client != null)
+                lock (_connectionLock)
                 {
-                    try
-                    {
-                        SafeUnsubscribeFromEvents();  // Clean event handlers first
-                        _client.Disconnect();
-                    }
-                    catch (Exception clientEx)
-                    {
-                        Logger.Warning($"Twitch client disconnect inner error: {clientEx.Message}");
-                    }
+                    _disconnectRequested = true;
+                    _connectionGeneration++;
+                    _isConnecting = false;
+                    _connectionTimeoutToken?.Cancel();
+                    _connectionTimeoutToken = null;
+                    client = _client;
                     _client = null;
+                    if (_settings != null)
+                        _settings.IsConnected = false;
+                    else
+                        Logger.Warning("Disconnect called with null _settings");
                 }
 
-                if (_settings != null)
+                CancelReconnect();
+                clientId = ClientId(client);
+                if (client != null)
+                    DropClientInstance(client, "user");
+
+                try
                 {
-                    _settings.IsConnected = false;
+                    OnDisconnected?.Invoke(_settings?.ChannelName ?? "Unknown");
                 }
-                else
+                catch (Exception invokeEx)
                 {
-                    Logger.Warning("Disconnect called with null _settings");
+                    Logger.Warning($"Twitch disconnect listeners failed: {invokeEx.Message}");
                 }
 
-                // Safe event invoke
-                OnDisconnected?.Invoke(_settings?.ChannelName ?? "Unknown");
-
-                Logger.Twitch("Disconnected from Twitch (clean shutdown)");
+                Logger.Twitch($"Disconnected from Twitch (clean shutdown) client={clientId}");
             }
             catch (Exception ex)
             {
                 Logger.Error($"Error disconnecting from Twitch: {ex.Message}");
-                // Fallback: force settings state
                 if (_settings != null)
                     _settings.IsConnected = false;
             }
         }
 
-        private void InitializeClient()
+        private bool InitializeClient(int generation)
         {
-            Logger.Debug("Initializing Twitch client...");
-
             string formattedToken = CleanOAuthToken(_settings.AccessToken);
             var credentials = new ConnectionCredentials(_settings.BotUsername, formattedToken);
-
-            // Full reset
-            if (_client != null)
-            {
-                SafeUnsubscribeFromEvents();
-                try { _client.Disconnect(); } catch { }
-                _client = null;
-            }
 
             var clientOptions = new ClientOptions
             {
                 MessagesAllowedInPeriod = 100,
                 ThrottlingPeriod = TimeSpan.FromSeconds(30),
+                // null skips only the immediate policy reconnect in Communication 1.0.6.
+                // StartMonitorTask still calls _Reconnect when NotConnectedCounter hits
+                // 25, 75, 150, 300, or 600+ (about 5s, 15s, 30s, 60s, 120s). That
+                // watchdog cannot be turned off. Dedup and Reconnect() cover it.
                 ReconnectionPolicy = null,
                 DisconnectWait = 1000
             };
 
-            var customClient = new WebSocketClient(clientOptions);
-            _client = new TwitchClient(customClient);
+            var socket = new WebSocketClient(clientOptions);
+            var client = new TwitchClient(socket);
+            int clientId = RegisterClient(client, generation);
 
-            _client.Initialize(credentials, _settings.ChannelName?.ToLowerInvariant());
+            lock (_connectionLock)
+            {
+                if (generation != _connectionGeneration || _disconnectRequested)
+                {
+                    // A newer Connect or Disconnect won. Do not keep this socket.
+                }
+                else
+                {
+                    _client = client;
+                }
+            }
 
+            if (!ReferenceEquals(_client, client))
+            {
+                lock (_connectionLock)
+                {
+                    if (generation != _connectionGeneration && _client == null)
+                        _isConnecting = false;
+                }
+
+                DropClientInstance(client, "superseded");
+                return false;
+            }
+
+            client.Initialize(credentials, _settings.ChannelName?.ToLowerInvariant());
             InitializeHelixApi(formattedToken);
+            SubscribeToEvents(client);
 
-            SubscribeToEvents();   // ← Must be BEFORE Connect()
+            Logger.Twitch($"Twitch connect starting client={clientId} gen={generation}");
+            client.Connect();
+            return true;
+        }
 
-            _client.Connect();
+        private void HandleConnectTimeout(Task task, int generation)
+        {
+            if (task.IsCanceled)
+                return;
 
-            Logger.Debug("Twitch client initialized and Connect() called");
+            TwitchClient doomed = null;
+            bool liveAttempt = false;
+            lock (_connectionLock)
+            {
+                if (generation != _connectionGeneration)
+                {
+                    doomed = FindClientByGeneration(generation);
+                    if (doomed == null || ReferenceEquals(doomed, _client))
+                        return;
+                }
+                else if (!_isConnecting || _client?.IsConnected == true)
+                {
+                    return;
+                }
+                else
+                {
+                    doomed = _client;
+                    _client = null;
+                    _isConnecting = false;
+                    _connectionGeneration++;
+                    if (_settings != null)
+                        _settings.IsConnected = false;
+                    liveAttempt = true;
+                }
+            }
+
+            if (doomed == null)
+                return;
+
+            if (!liveAttempt)
+            {
+                Logger.Twitch($"Ignoring timed-out connect gen={generation} client={ClientId(doomed)}");
+                DropClientInstance(doomed, "abandoned-timeout");
+                return;
+            }
+
+            Logger.Error("Twitch connection timeout after 15s");
+            DropClientInstance(doomed, "timeout");
+            try
+            {
+                OnDisconnected?.Invoke(_settings?.ChannelName ?? "Unknown");
+            }
+            catch (Exception invokeEx)
+            {
+                Logger.Warning($"Twitch disconnect listeners failed: {invokeEx.Message}");
+            }
         }
 
         private void InitializeHelixApi(string accessToken)
@@ -302,25 +411,26 @@ namespace CAP_ChatInteractive
             return token;
         }
 
-        private void SubscribeToEvents()
+        private void SubscribeToEvents(TwitchClient client)
         {
-            if (_client == null) return;
+            if (client == null)
+                return;
 
             try
             {
-                _client.OnConnected += OnClientConnected;
-                _client.OnJoinedChannel += OnJoinedChannel;
-                _client.OnMessageReceived += OnChatMessageReceived;
-                _client.OnWhisperReceived += OnWhisperMessageReceived;
-                _client.OnConnectionError += OnConnectionError;
-                _client.OnDisconnected += OnClientDisconnected;
-                _client.OnError += OnClientError;
-                _client.OnIncorrectLogin += OnIncorrectLogin;
-                _client.OnUserJoined += OnUserJoined;
-                _client.OnUserLeft += OnUserLeft;
-                _client.OnRaidNotification += OnRaidNotificationReceived;
+                client.OnConnected += OnClientConnected;
+                client.OnJoinedChannel += OnJoinedChannel;
+                client.OnMessageReceived += OnChatMessageReceived;
+                client.OnWhisperReceived += OnWhisperMessageReceived;
+                client.OnConnectionError += OnConnectionError;
+                client.OnDisconnected += OnClientDisconnected;
+                client.OnError += OnClientError;
+                client.OnIncorrectLogin += OnIncorrectLogin;
+                client.OnUserJoined += OnUserJoined;
+                client.OnUserLeft += OnUserLeft;
+                client.OnRaidNotification += OnRaidNotificationReceived;
 
-                Logger.Debug("Twitch events subscribed successfully");
+                Logger.Twitch($"Twitch events subscribed client={ClientId(client)}");
             }
             catch (Exception ex)
             {
@@ -328,57 +438,405 @@ namespace CAP_ChatInteractive
             }
         }
 
-        private void SafeUnsubscribeFromEvents()
+        private void SafeUnsubscribeFromEvents(TwitchClient client)
         {
-            if (_client == null) return;
+            if (client == null)
+                return;
 
             try
             {
-                _client.OnConnected -= OnClientConnected;
-                _client.OnJoinedChannel -= OnJoinedChannel;
-                _client.OnMessageReceived -= OnChatMessageReceived;
-                _client.OnWhisperReceived -= OnWhisperMessageReceived;
-                _client.OnConnectionError -= OnConnectionError;
-                _client.OnDisconnected -= OnClientDisconnected;
-                _client.OnError -= OnClientError;
-                _client.OnIncorrectLogin -= OnIncorrectLogin;
-                _client.OnUserJoined -= OnUserJoined;
-                _client.OnUserLeft -= OnUserLeft;
-                _client.OnRaidNotification -= OnRaidNotificationReceived;
+                client.OnConnected -= OnClientConnected;
+                client.OnJoinedChannel -= OnJoinedChannel;
+                client.OnMessageReceived -= OnChatMessageReceived;
+                client.OnWhisperReceived -= OnWhisperMessageReceived;
+                client.OnConnectionError -= OnConnectionError;
+                client.OnDisconnected -= OnClientDisconnected;
+                client.OnError -= OnClientError;
+                client.OnIncorrectLogin -= OnIncorrectLogin;
+                client.OnUserJoined -= OnUserJoined;
+                client.OnUserLeft -= OnUserLeft;
+                client.OnRaidNotification -= OnRaidNotificationReceived;
 
-                Logger.Debug("Twitch events unsubscribed safely");
+                Logger.Twitch($"Twitch events unsubscribed client={ClientId(client)}");
             }
             catch (Exception ex)
             {
-                Logger.Warning($"SafeUnsubscribe partial failure: {ex.Message}");
+                Logger.Warning($"SafeUnsubscribe partial failure client={ClientId(client)}: {ex.Message}");
             }
+        }
+
+        private int RegisterClient(TwitchClient client, int generation)
+        {
+            int id = Interlocked.Increment(ref _clientInstanceId);
+            lock (_connectionLock)
+            {
+                _clientIds[client] = id;
+                _clientGenerations[client] = generation;
+            }
+            return id;
+        }
+
+        private int ClientId(TwitchClient client)
+        {
+            if (client == null)
+                return 0;
+            lock (_connectionLock)
+            {
+                return _clientIds.TryGetValue(client, out int id) ? id : 0;
+            }
+        }
+
+        private TwitchClient FindClientByGeneration(int generation)
+        {
+            foreach (KeyValuePair<TwitchClient, int> pair in _clientGenerations)
+            {
+                if (pair.Value == generation)
+                    return pair.Key;
+            }
+            return null;
+        }
+
+        private void ForgetClient(TwitchClient client)
+        {
+            if (client == null)
+                return;
+            lock (_connectionLock)
+            {
+                _clientIds.Remove(client);
+                _clientGenerations.Remove(client);
+            }
+        }
+
+        /// <summary>Unsubscribe and close one instance. Safe to call more than once.</summary>
+        private void DropClientInstance(TwitchClient client, string reason)
+        {
+            if (client == null)
+                return;
+
+            int id = ClientId(client);
+            SafeUnsubscribeFromEvents(client);
+            try
+            {
+                client.Disconnect();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Twitch client={id} disconnect ({reason}): {ex.Message}");
+            }
+
+            ForgetClient(client);
+            Logger.Twitch($"Dropped Twitch client={id} ({reason})");
+        }
+
+        private void QueueDrop(TwitchClient client, string reason)
+        {
+            if (client == null)
+                return;
+            Task.Run(() => DropClientInstance(client, reason));
+        }
+
+        private bool IsCurrentAttempt(object sender)
+        {
+            var client = sender as TwitchClient;
+            if (client == null)
+                return false;
+            lock (_connectionLock)
+            {
+                if (!ReferenceEquals(client, _client))
+                    return false;
+                return _clientGenerations.TryGetValue(client, out int generation)
+                    && generation == _connectionGeneration;
+            }
+        }
+
+        /// <summary>
+        /// Late connect or join from a client this service already replaced.
+        /// Queued so we do not call Disconnect from inside TwitchLib's Close.
+        /// </summary>
+        private void IgnoreAbandoned(object sender, string what)
+        {
+            var client = sender as TwitchClient;
+            Logger.Twitch($"Ignoring late Twitch {what} client={ClientId(client)}");
+            if (client == null)
+                return;
+
+            lock (_connectionLock)
+            {
+                if (ReferenceEquals(_client, client))
+                {
+                    _client = null;
+                    _isConnecting = false;
+                    if (_settings != null)
+                        _settings.IsConnected = false;
+                }
+            }
+
+            QueueDrop(client, "abandoned-" + what);
+        }
+
+        private void CancelReconnect()
+        {
+            Interlocked.Increment(ref _reconnectEpoch);
+            Interlocked.Exchange(ref _reconnectInProgress, 0);
+        }
+
+        private static TimeSpan ReconnectDelay(int failures)
+        {
+            if (failures <= 0)
+                return TimeSpan.FromSeconds(1);
+            if (failures == 1)
+                return TimeSpan.FromSeconds(2);
+            if (failures == 2)
+                return TimeSpan.FromSeconds(4);
+            if (failures == 3)
+                return TimeSpan.FromSeconds(8);
+            return TimeSpan.FromSeconds(30);
+        }
+
+        private bool ShouldDropDuplicate(string id, string kind)
+        {
+            if (string.IsNullOrEmpty(id))
+                return false;
+
+            string key = kind + ":" + id;
+            DateTime now = DateTime.UtcNow;
+            lock (_seenMessageLock)
+            {
+                if (_seenMessageIds.ContainsKey(key))
+                {
+                    Logger.Warning($"Dropped duplicate Twitch {kind} id={id}");
+                    return true;
+                }
+
+                _seenMessageIds[key] = now;
+                PruneSeenMessages(now);
+            }
+
+            return false;
+        }
+
+        private void PruneSeenMessages(DateTime now)
+        {
+            if (_seenMessageIds.Count == 0)
+                return;
+
+            List<string> remove = null;
+            foreach (KeyValuePair<string, DateTime> pair in _seenMessageIds)
+            {
+                if (now - pair.Value <= SeenMessageIdWindow)
+                    continue;
+                if (remove == null)
+                    remove = new List<string>();
+                remove.Add(pair.Key);
+            }
+
+            if (remove != null)
+            {
+                for (int i = 0; i < remove.Count; i++)
+                    _seenMessageIds.Remove(remove[i]);
+            }
+
+            while (_seenMessageIds.Count > SeenMessageIdCap)
+            {
+                string oldestKey = null;
+                DateTime oldest = DateTime.MaxValue;
+                foreach (KeyValuePair<string, DateTime> pair in _seenMessageIds)
+                {
+                    if (pair.Value < oldest)
+                    {
+                        oldest = pair.Value;
+                        oldestKey = pair.Key;
+                    }
+                }
+
+                if (oldestKey == null)
+                    break;
+                _seenMessageIds.Remove(oldestKey);
+            }
+        }
+
+        private void BeginReconnect(TwitchClient orphan)
+        {
+            if (Interlocked.CompareExchange(ref _reconnectInProgress, 1, 0) != 0)
+            {
+                _attemptLost = 1;
+                Logger.Twitch($"Twitch disconnect during reconnect client={ClientId(orphan)}");
+                return;
+            }
+
+            _attemptLost = 0;
+            int epoch = Volatile.Read(ref _reconnectEpoch);
+            Task.Run(() => ReconnectWorker(epoch, orphan));
+        }
+
+        /// <summary>
+        /// One reconnect at a time. Waits out TwitchLib's in-flight Open, closes that
+        /// client, then connects a new one. Backs off when the new attempt fails.
+        /// </summary>
+        private void ReconnectWorker(int epoch, TwitchClient orphan)
+        {
+            bool retryAfterFailure = false;
+            try
+            {
+                if (orphan != null)
+                {
+                    TwitchClient ghost = orphan;
+                    Task.Delay(12000).ContinueWith(t =>
+                    {
+                        if (!ReferenceEquals(ghost, _client))
+                            DropClientInstance(ghost, "ghost");
+                    });
+                }
+
+                while (epoch == Volatile.Read(ref _reconnectEpoch) && !_disconnectRequested)
+                {
+                    TimeSpan delay = ReconnectDelay(_reconnectFailures);
+                    DateTime notBefore = _nextReconnectUtc;
+                    DateTime now = DateTime.UtcNow;
+                    if (notBefore > now)
+                    {
+                        TimeSpan extra = notBefore - now;
+                        if (extra > delay)
+                            delay = extra;
+                    }
+
+                    if (delay > TimeSpan.Zero)
+                        Thread.Sleep(delay);
+
+                    if (epoch != Volatile.Read(ref _reconnectEpoch) || _disconnectRequested)
+                        return;
+                    if (_settings == null || !_settings.CanConnect)
+                        return;
+
+                    if (orphan != null)
+                    {
+                        lock (_connectionLock)
+                        {
+                            if (ReferenceEquals(_client, orphan))
+                            {
+                                _client = null;
+                                _isConnecting = false;
+                            }
+                        }
+
+                        DropClientInstance(orphan, "reconnect");
+                        orphan = null;
+                    }
+
+                    if (epoch != Volatile.Read(ref _reconnectEpoch) || _disconnectRequested)
+                        return;
+
+                    _attemptLost = 0;
+                    int generation;
+                    bool started = ConnectCore();
+                    lock (_connectionLock)
+                        generation = _connectionGeneration;
+
+                    if (epoch != Volatile.Read(ref _reconnectEpoch) || _disconnectRequested)
+                        return;
+
+                    if (!started)
+                    {
+                        if (_settings?.IsConnected == true || _isConnecting)
+                            return;
+                        CountReconnectFailure();
+                        continue;
+                    }
+
+                    DateTime deadline = DateTime.UtcNow.AddSeconds(20);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        if (epoch != Volatile.Read(ref _reconnectEpoch) || _disconnectRequested)
+                            return;
+                        if (_settings?.IsConnected == true)
+                        {
+                            _reconnectFailures = 0;
+                            _nextReconnectUtc = DateTime.MinValue;
+                            return;
+                        }
+
+                        if (Volatile.Read(ref _attemptLost) == 1 || _connectionGeneration != generation)
+                            break;
+                        Thread.Sleep(200);
+                    }
+
+                    if (_settings?.IsConnected == true)
+                    {
+                        _reconnectFailures = 0;
+                        _nextReconnectUtc = DateTime.MinValue;
+                        return;
+                    }
+
+                    if (epoch != Volatile.Read(ref _reconnectEpoch) || _disconnectRequested)
+                        return;
+
+                    CountReconnectFailure();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Twitch reconnect failed: {ex.Message}");
+                if (epoch == Volatile.Read(ref _reconnectEpoch) && !_disconnectRequested)
+                {
+                    CountReconnectFailure();
+                    retryAfterFailure = true;
+                }
+            }
+            finally
+            {
+                if (epoch == Volatile.Read(ref _reconnectEpoch))
+                    Interlocked.Exchange(ref _reconnectInProgress, 0);
+            }
+
+            if (retryAfterFailure && epoch == Volatile.Read(ref _reconnectEpoch) && !_disconnectRequested)
+                BeginReconnect(null);
+        }
+
+        private void CountReconnectFailure()
+        {
+            int failures = Interlocked.Increment(ref _reconnectFailures);
+            TimeSpan delay = ReconnectDelay(failures);
+            _nextReconnectUtc = DateTime.UtcNow.Add(delay);
+            Logger.Twitch($"Twitch reconnect attempt failed ({failures}). Next try in {delay.TotalSeconds:0}s.");
         }
 
         #region Twitch Client Event Handlers
 
         private void OnClientConnected(object sender, OnConnectedArgs e)
         {
-            // Logger.Twitch($"Connected to Twitch IRC as {e.BotUsername}");
+            if (!IsCurrentAttempt(sender))
+            {
+                IgnoreAbandoned(sender, "connect");
+                return;
+            }
+
             _isConnecting = false;
             _connectionTimeoutToken?.Cancel();
 
-            // The old mod automatically joins channels after connection
+            var client = (TwitchClient)sender;
+            Logger.Twitch($"Twitch connected client={ClientId(client)}");
+
             if (!string.IsNullOrEmpty(_settings.ChannelName))
-            {
-                // Logger.Debug($"Attempting to join channel: {_settings.ChannelName}");
-                _client.JoinChannel(_settings.ChannelName.ToLowerInvariant());
-            }
+                client.JoinChannel(_settings.ChannelName.ToLowerInvariant());
         }
 
         private void OnJoinedChannel(object sender, OnJoinedChannelArgs e)
         {
+            if (!IsCurrentAttempt(sender))
+            {
+                IgnoreAbandoned(sender, "join");
+                return;
+            }
+
             var settings = CAPChatInteractiveMod.Instance.Settings.GlobalSettings;
             string modVer = settings.modVersion;
-            // NOW we're fully connected and in the channel
 
             _isConnecting = false;
             _connectionTimeoutToken?.Cancel();
             _settings.IsConnected = true;
+            _reconnectFailures = 0;
+            _nextReconnectUtc = DateTime.MinValue;
+            _attemptLost = 0;
             OnConnected?.Invoke(_settings.ChannelName);
 
 
@@ -386,26 +844,32 @@ namespace CAP_ChatInteractive
             //Logger.Debug($"Channel join confirmed for: {_settings.ChannelName}");
 
             // Send connection message if configured
+            var joinedClient = (TwitchClient)sender;
             if (_settings.AutoConnect)
             {
                 Task.Delay(1000).ContinueWith(t =>
                 {
-                    if (IsConnected)
+                    if (IsCurrentAttempt(joinedClient) && IsConnected)
                     {
-                        _client.SendMessage(e.Channel, $"[CAP] Rimworld Interactive Chat Service version {modVer} activated!", false);
+                        joinedClient.SendMessage(e.Channel, $"[CAP] Rimworld Interactive Chat Service version {modVer} activated!", false);
                     }
                 });
             }
 
             // Lets leave this one permanent for the logs since it's a critical milestone in the connection process and can help with debugging connection issues
-            Logger.Twitch($"SUCCESS: Joined channel: {e.Channel}");
+            Logger.Twitch($"SUCCESS: Joined channel: {e.Channel} client={ClientId(joinedClient)}");
             // Causes error on startup with DefOf MessageTypeDefOf because not initialized yet
             // Messages.Message($"Connected to Twitch: {_settings.ChannelName}");
         }
 
         private void OnChatMessageReceived(object sender, OnMessageReceivedArgs e)
         {
+            if (!IsCurrentAttempt(sender))
+                return;
+
             var message = e.ChatMessage;
+            if (message != null && ShouldDropDuplicate(message.Id, "chat"))
+                return;
 
             // Check if forceUseWhisper is enabled
             if (_settings.forceUseWhisper)
@@ -452,7 +916,12 @@ namespace CAP_ChatInteractive
 
         private void OnWhisperMessageReceived(object sender, OnWhisperReceivedArgs e)
         {
+            if (!IsCurrentAttempt(sender))
+                return;
+
             var whisper = e.WhisperMessage;
+            if (whisper != null && ShouldDropDuplicate(whisper.MessageId, "whisper"))
+                return;
             Logger.Debug($"Twitch whisper from {whisper.Username}: {whisper.Message}");
 
             // Create unified whisper wrapper
@@ -1050,11 +1519,60 @@ namespace CAP_ChatInteractive
 
         private void OnClientDisconnected(object sender, OnDisconnectedEventArgs e)
         {
-            Logger.Warning("Disconnected from Twitch");
-            _settings.IsConnected = false;
-            _isConnecting = false;
-            _connectionTimeoutToken?.Cancel();
-            OnDisconnected?.Invoke(_settings.ChannelName);
+            var client = sender as TwitchClient;
+            int clientId = ClientId(client);
+            Logger.Twitch($"Disconnected from Twitch client={clientId}");
+
+            // _Reconnect calls Open as soon as this returns. Detach first so that
+            // ghost socket cannot deliver chat into RICS.
+            SafeUnsubscribeFromEvents(client);
+
+            bool live;
+            lock (_connectionLock)
+            {
+                live = ReferenceEquals(client, _client);
+                if (live)
+                {
+                    _client = null;
+                    _isConnecting = false;
+                    _connectionTimeoutToken?.Cancel();
+                    _connectionGeneration++;
+                    if (_settings != null)
+                        _settings.IsConnected = false;
+                }
+            }
+
+            if (!live)
+            {
+                Logger.Twitch($"Ignoring disconnect from stale client={clientId}");
+                QueueDrop(client, "stale-disconnect");
+                return;
+            }
+
+            try
+            {
+                OnDisconnected?.Invoke(_settings?.ChannelName ?? "Unknown");
+            }
+            catch (Exception invokeEx)
+            {
+                Logger.Warning($"Twitch disconnect listeners failed: {invokeEx.Message}");
+            }
+
+            if (_disconnectRequested)
+                return;
+
+            DateTime now = DateTime.UtcNow;
+            if (now < _ignoreDisconnectUntil)
+            {
+                Logger.Twitch($"Ignoring extra Twitch disconnect client={clientId}");
+                _attemptLost = 1;
+                if (Volatile.Read(ref _reconnectInProgress) == 0)
+                    BeginReconnect(client);
+                return;
+            }
+
+            _ignoreDisconnectUntil = now.Add(DisconnectDebounce);
+            BeginReconnect(client);
         }
 
         private void OnClientError(object sender, OnErrorEventArgs e)
@@ -1067,9 +1585,16 @@ namespace CAP_ChatInteractive
         private void OnIncorrectLogin(object sender, OnIncorrectLoginArgs e)
         {
             Logger.Error($"Twitch login failed: Invalid credentials - Exception: {e.Exception.Message}");
-            _settings.IsConnected = false;
-            _isConnecting = false;
-            _connectionTimeoutToken?.Cancel();
+            lock (_connectionLock)
+            {
+                _disconnectRequested = true;
+                _settings.IsConnected = false;
+                _isConnecting = false;
+                _connectionTimeoutToken?.Cancel();
+                _connectionGeneration++;
+            }
+
+            CancelReconnect();
 
             // Detailed guidance stays in the log only (Messages.Message removed — can fire before MessageTypeDefOf is initialized)
             Logger.Error("Twitch login failed. Possible issues: OAuth token expired/invalid, Bot username doesn't match token account, Token not a 'Bot Chat Token', or regenerate at twitchtokengenerator.com");

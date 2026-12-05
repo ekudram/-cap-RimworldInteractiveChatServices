@@ -115,6 +115,12 @@
     <Copy SourceFiles="C:\Program Files (x86)\Steam\steamapps\common\RimWorld\Mods\[CAP] Chat Interactive\1.6\Patches\ApparelCategoryPatches.xml"
           DestinationFolder="C:\Program Files (x86)\Steam\steamapps\common\RimWorld\Mods\[CAP] Chat Interactive\1.7\Patches"
           SkipUnchangedFiles="true" />
+    <!-- Same build serves both load folders. 1.7 is the csproj OutputPath. -->
+    <Copy SourceFiles="$(TargetPath)"
+          DestinationFolder="C:\Program Files (x86)\Steam\steamapps\common\RimWorld\Mods\[CAP] Chat Interactive\1.6\Assemblies" />
+    <Copy SourceFiles="$(TargetPath).config"
+          DestinationFolder="C:\Program Files (x86)\Steam\steamapps\common\RimWorld\Mods\[CAP] Chat Interactive\1.6\Assemblies"
+          Condition="Exists('$(TargetPath).config')" />
   </Target>
 
 </Project>
