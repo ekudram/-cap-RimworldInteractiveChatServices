@@ -485,7 +485,7 @@ Also changed message about Ownership and adding mid game to be more clear about 
                         {"1.58",
 @"===========================================================
                          RICS version 1.58 - Changelog
-                         Pre-Release
+                         Dec 5, 2026
 ===========================================================
 
 <b>ADDED</b>
@@ -499,6 +499,7 @@ Also changed message about Ownership and adding mid game to be more clear about 
 - !bal karma face follows the karma cap. It stays the same when the cap is 200.
 - !passion follows Vanilla Skills Expanded when that mod is loaded. A success steps one passion, including apathy. A critical success that reaches burning goes on to critical, the top passion. A critical failure does not clear apathy. If apathy is the only passion, the result is a useless skill or a laugh.
 - An unknown skill, an expertise name, or a skill the pawn cannot use no longer takes coins on !passion.
+- Fixed duplicate Twitch commands after Twitch auto-reconnect; added message dedup and safer reconnect.
 
 <b>TRANSLATIONS</b>
 ───────────────────
