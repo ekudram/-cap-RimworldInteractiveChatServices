@@ -22,6 +22,8 @@
   <RICS.Message.EventsPerCooldownDesc>Limit of {0} event purchases per cooldown period</RICS.Message.EventsPerCooldownDesc>
   <RICS.Message.KarmaLimits>Limit events by karma type</RICS.Message.KarmaLimits>
   <RICS.Message.KarmaLimitsDesc>When enabled, events will only be available if the character's karma matches the event's karma type</RICS.Message.KarmaLimitsDesc>
+  <RICS.Message.BlockRaidDuringActiveThreat>Block !raid while a colony is under attack</RICS.Message.BlockRaidDuringActiveThreat>
+  <RICS.Message.BlockRaidDuringActiveThreatDesc>When on, !raid will not land on a colony that is already fighting. If every colony is fighting, the command is refused and coins are not taken. Sleeping mechs and a closed ancient danger do not count.</RICS.Message.BlockRaidDuringActiveThreatDesc>
   <RICS.Message.MaxItemPurchasesDesc>Viewers can purchase up to {0} items per game day before cooldown</RICS.Message.MaxItemPurchasesDesc>
   
   

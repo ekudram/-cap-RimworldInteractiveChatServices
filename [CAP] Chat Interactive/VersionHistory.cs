@@ -482,6 +482,26 @@ Also changed message about Ownership and adding mid game to be more clear about 
 - !mypawn story race and xenotype keys.
 "
                 },
+                        {"1.59",
+@"===========================================================
+                         RICS version 1.59 - Changelog
+                         Pre-Release
+===========================================================
+
+<b>FIXED</b>
+────────────
+- !militaryaid karma no longer jumps to the cap. It uses the same karma-per-100-coins scale as raids and other events.
+
+<b>ADDED</b>
+────────────
+- Optional setting, off by default: !raid will not land on a colony that is already under attack. If every colony is fighting, the command is refused and coins are not taken. Sleeping mechs and a closed ancient danger do not count.
+
+<b>TRANSLATIONS</b>
+───────────────────
+- Game Events setting for blocking !raid during an attack, and the chat line when !raid is refused.
+
+"
+                },
                         {"1.58",
 @"===========================================================
                          RICS version 1.58 - Changelog

@@ -16,6 +16,7 @@
 	<RICS.Raid.StrategyNotAllowed>Strategy '{0}' is not allowed. Allowed strategies: {1}</RICS.Raid.StrategyNotAllowed>
 
 	<RICS.Raid.GameNotReady>Game not ready for raid (no colony, in menu, etc.)</RICS.Raid.GameNotReady>
+	<RICS.Raid.BlockedActiveThreat>!raid is blocked. Every colony is already under attack. No coins were taken.</RICS.Raid.BlockedActiveThreat>
 
 	<RICS.Raid.MechClusterRequiresRoyalty>Mech Cluster raids require the Royalty DLC. Use '!raid mech' for standard mechanoid raids.</RICS.Raid.MechClusterRequiresRoyalty>
 	<RICS.Raid.WaterRequiresBiotech>Water edge raids require the Biotech DLC.</RICS.Raid.WaterRequiresBiotech>

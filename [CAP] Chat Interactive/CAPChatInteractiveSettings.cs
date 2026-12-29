@@ -162,7 +162,7 @@ namespace CAP_ChatInteractive
     {
         // Chat and the version-history subtitle read modVersion. XML does not scribe it.
         // JSON backups must not either: an old file was pasting "1.50" over this DLL.
-        public const string CompiledModVersion = "1.58";
+        public const string CompiledModVersion = "1.59";
         [JsonIgnore]
         public string modVersion = CompiledModVersion;
         public string modVersionSaved = "";
@@ -239,6 +239,12 @@ namespace CAP_ChatInteractive
         public int EventCooldownDays = 5;
         public int EventsperCooldown = 25; // # of events per Cooldowndays 
         public bool KarmaTypeLimitsEnabled = false;
+
+        /// <summary>
+        /// When true, !raid will not land on a player home that already has an active hostile threat.
+        /// If every player home is already fighting, the command is refused and coins are not taken.
+        /// </summary>
+        public bool BlockRaidDuringActiveThreat = false;
         public int MaxBadEvents = 3;
         public int MaxGoodEvents = 10;
         public int MaxNeutralEvents = 10;
@@ -477,6 +483,7 @@ namespace CAP_ChatInteractive
             Scribe_Values.Look(ref EventCooldownDays, "eventCooldownDays", 5);
             Scribe_Values.Look(ref EventsperCooldown, "eventsperCooldown", 25);
             Scribe_Values.Look(ref KarmaTypeLimitsEnabled, "karmaTypeLimitsEnabled", false);
+            Scribe_Values.Look(ref BlockRaidDuringActiveThreat, "blockRaidDuringActiveThreat", false);
             Scribe_Values.Look(ref MaxBadEvents, "maxBadEvents", 3);
             Scribe_Values.Look(ref MaxGoodEvents, "maxGoodEvents", 10);
             Scribe_Values.Look(ref MaxNeutralEvents, "maxNeutralEvents", 10);

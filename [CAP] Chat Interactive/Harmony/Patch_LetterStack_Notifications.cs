@@ -8,6 +8,7 @@ using RimWorld.Planet;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using Verse;
 using Verse.AI.Group;
@@ -698,6 +699,8 @@ namespace CAP_ChatInteractive.AI
                     }
                 }
 
+                killerDetail += BuildMagicCauseTag(dinfo);
+
                 var deathLoc = AIChatBotService.TryCreateMapLocationFromThing(pawn);
                 AiMapSlicePayload deathSlice = null;
                 try
@@ -724,6 +727,169 @@ namespace CAP_ChatInteractive.AI
             {
                 Logger.Warning($"[RICS AI] Death notification postfix failed (non-fatal): {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Optional tail for Masie when the blow came from an ability or psycast.
+        /// Empty when there is no magic signal. Never throws.
+        /// </summary>
+        internal static string BuildMagicCauseTag(DamageInfo? dinfo)
+        {
+            try
+            {
+                if (!dinfo.HasValue)
+                    return "";
+
+                DamageInfo info = dinfo.Value;
+                ThingDef weapon = info.Weapon;
+                AbilityDef ability = TryAbilityFromWeapon(weapon);
+                if (ability == null && info.Instigator is Pawn caster)
+                {
+                    ability = TryAbilityFromCurrentVerb(caster);
+                    if (ability == null && weapon == null)
+                        ability = TryRecentCast(caster);
+                }
+
+                return FormatMagicCauseTag(ability);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static AbilityDef TryAbilityFromWeapon(ThingDef weapon)
+        {
+            if (weapon == null)
+                return null;
+
+            AbilityDef equipped = weapon.GetCompProperties<CompProperties_EquippableAbility>()?.abilityDef;
+            if (equipped != null)
+                return equipped;
+
+            List<AbilityDef> abilities = DefDatabase<AbilityDef>.AllDefsListForReading;
+            if (abilities == null)
+                return null;
+
+            AbilityDef sameName = null;
+            for (int i = 0; i < abilities.Count; i++)
+            {
+                AbilityDef candidate = abilities[i];
+                if (candidate == null)
+                    continue;
+
+                if (candidate.verbProperties != null && candidate.verbProperties.defaultProjectile == weapon)
+                    return candidate;
+
+                if (sameName == null
+                    && candidate.modContentPack != null
+                    && weapon.modContentPack != null
+                    && ReferenceEquals(candidate.modContentPack, weapon.modContentPack)
+                    && string.Equals(candidate.defName, weapon.defName, StringComparison.OrdinalIgnoreCase))
+                {
+                    sameName = candidate;
+                }
+            }
+
+            return sameName;
+        }
+
+        private static AbilityDef TryAbilityFromCurrentVerb(Pawn pawn)
+        {
+            Verb verb = pawn?.CurJob?.verbToUse;
+            if (verb == null)
+                return null;
+
+            if (verb is IAbilityVerb abilityVerb && abilityVerb.Ability?.def != null)
+                return abilityVerb.Ability.def;
+
+            return AbilityDefFromObject(ReadNamedMember(verb, "Ability") ?? ReadNamedMember(verb, "ability"));
+        }
+
+        /// <summary>
+        /// Used only when the damage recorded no weapon, so a gunshot after a cast is not tagged.
+        /// </summary>
+        private static AbilityDef TryRecentCast(Pawn pawn)
+        {
+            List<Ability> abilities = pawn?.abilities?.AllAbilitiesForReading;
+            if (abilities == null || Find.TickManager == null)
+                return null;
+
+            int now = Find.TickManager.TicksGame;
+            Ability best = null;
+            for (int i = 0; i < abilities.Count; i++)
+            {
+                Ability ability = abilities[i];
+                if (ability?.def == null || ability.lastCastTick < 0)
+                    continue;
+
+                int age = now - ability.lastCastTick;
+                if (age < 0 || age > 5)
+                    continue;
+
+                if (best == null || ability.lastCastTick > best.lastCastTick)
+                    best = ability;
+            }
+
+            return best?.def;
+        }
+
+        private static object ReadNamedMember(object source, string name)
+        {
+            if (source == null || string.IsNullOrEmpty(name))
+                return null;
+
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Type type = source.GetType();
+            PropertyInfo property = type.GetProperty(name, flags);
+            if (property != null)
+                return property.GetValue(source, null);
+
+            FieldInfo field = type.GetField(name, flags);
+            return field?.GetValue(source);
+        }
+
+        private static AbilityDef AbilityDefFromObject(object value)
+        {
+            if (value == null)
+                return null;
+            if (value is Ability ability && ability.def != null)
+                return ability.def;
+            if (value is AbilityDef abilityDef)
+                return abilityDef;
+
+            return ReadNamedMember(value, "def") as AbilityDef;
+        }
+
+        private static string FormatMagicCauseTag(AbilityDef def)
+        {
+            if (def == null)
+                return "";
+
+            string label = def.label;
+            if (!string.IsNullOrEmpty(label))
+                label = label.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (string.IsNullOrEmpty(label))
+                label = def.defName;
+            if (string.IsNullOrEmpty(label))
+                return "";
+
+            string kind = IsPsycastAbility(def) ? "psycast" : "ability";
+            return $" [cause: {kind} {label}]";
+        }
+
+        private static bool IsPsycastAbility(AbilityDef def)
+        {
+            if (def.IsPsycast)
+                return true;
+
+            string typeName = def.abilityClass?.FullName;
+            if (!string.IsNullOrEmpty(typeName) && typeName.IndexOf("Psycast", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            string packageId = def.modContentPack?.PackageId;
+            return !string.IsNullOrEmpty(packageId)
+                && packageId.IndexOf("Psycast", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         /// <summary>
@@ -938,6 +1104,8 @@ namespace CAP_ChatInteractive.AI
                 {
                     byDetail = " was downed";
                 }
+
+                byDetail += Patch_Pawn_Kill_DeathNotifications.BuildMagicCauseTag(dinfo);
 
                 var loc = AIChatBotService.TryCreateMapLocationFromThing(pawn);
                 string message = $"{entityDesc}{byDetail} on {mapLabel}{mapContext}{AIChatBotService.FormatCoordsProse(loc)}";

@@ -112,6 +112,12 @@ namespace CAP_ChatInteractive.Commands.CommandHandlers
                     return "RICS.Raid.GameNotReady".Translate();
                 }
 
+                // Before any coins. Refuse only when every player home is already fighting.
+                if (settings.BlockRaidDuringActiveThreat && AllPlayerHomesUnderActiveThreat())
+                {
+                    return "RICS.Raid.BlockedActiveThreat".Translate();
+                }
+
                 var validationResult = ValidateRaidType(raidType);
                 if (!validationResult.IsValid)
                 {
@@ -185,10 +191,16 @@ namespace CAP_ChatInteractive.Commands.CommandHandlers
             }
 
             // Try each player map until we find one that works
+            bool skipMapsAlreadyFighting = CAPChatInteractiveMod.Instance?.Settings?.GlobalSettings?.BlockRaidDuringActiveThreat == true;
+
             foreach (var map in playerMaps)
             {
                 try
                 {
+                    // Do not drop a second raid onto a home that is already under attack.
+                    if (skipMapsAlreadyFighting && GenHostility.AnyHostileActiveThreatToPlayer(map))
+                        continue;
+
                     var raidConfig = GetRaidConfiguration(raidType, strategy, wager, map);
                     if (raidConfig?.IncidentWorker == null)
                         continue;
@@ -568,6 +580,19 @@ namespace CAP_ChatInteractive.Commands.CommandHandlers
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// True when every player home already has an active hostile threat.
+        /// Defaults ignore dormant pawns and fogged things (sleeping mechs, closed ancient danger).
+        /// </summary>
+        private static bool AllPlayerHomesUnderActiveThreat()
+        {
+            var playerMaps = Current.Game?.Maps?.Where(map => map != null && map.IsPlayerHome).ToList();
+            if (playerMaps == null || playerMaps.Count == 0)
+                return false;
+
+            return playerMaps.All(map => GenHostility.AnyHostileActiveThreatToPlayer(map));
         }
 
         private static bool IsGameReadyForRaid()

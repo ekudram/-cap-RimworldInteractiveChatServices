@@ -1,10 +1,10 @@
 <Project>
-  <!-- Windows Details tab. File version must be four numbers. Product version matches chat (modVersion 1.58). -->
+  <!-- Windows Details tab. File version must be four numbers. Product version matches chat (modVersion 1.59). -->
   <PropertyGroup>
-    <Version>1.58.0</Version>
-    <AssemblyVersion>1.58.0.0</AssemblyVersion>
-    <FileVersion>1.58.0.0</FileVersion>
-    <InformationalVersion>1.58</InformationalVersion>
+    <Version>1.59.0</Version>
+    <AssemblyVersion>1.59.0.0</AssemblyVersion>
+    <FileVersion>1.59.0.0</FileVersion>
+    <InformationalVersion>1.59</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 </Project>
