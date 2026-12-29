@@ -153,7 +153,7 @@ namespace CAP_ChatInteractive.Commands.CommandHandlers
                 return Mathf.Max(3f, wager / 300f);
 
             float baseGain = settings.KarmaGainPerGoodEvent;
-            float priceBasedGain = wager * settings.KarmaEventPriceMultiplier;
+            float priceBasedGain = wager * settings.KarmaEventPriceMultiplier / 100f;
             float totalGain = baseGain + priceBasedGain;
             float wagerScale = Mathf.Clamp(wager / 1500f, 0.5f, 3.0f);
             totalGain *= wagerScale;
